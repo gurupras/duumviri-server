@@ -1,21 +1,29 @@
-# Play server for co-op over the internet (phase 0 prototype)
+# duumviri-server
 
-One static program that two players' games point at. It
+The play server for [Duumviri](https://github.com/gurupras/duumviri), two-player co-op for
+Caesar III: one static program that two players' games point at.
+
+**Status: prototype.** The released game does not use it yet: today players connect by address.
+The server runs and has been tried with the test client in `client/`. Nothing between the games is
+encrypted yet.
+
+It
 
 - keeps rooms named by the start of a game's code and passes messages between the two sides,
 - is their STUN and TURN server ([pion/turn](https://github.com/pion/turn), MIT), with
   credentials it makes itself once the host has let a guest in. There are no accounts.
 
-A throwaway test client is in `client/`. Nothing between the games is encrypted yet.
+Builds for Linux, macOS and Windows are on the
+[releases page](https://github.com/gurupras/duumviri-server/releases).
 
 ## Running a server
 
 Open **one UDP port, 7734** (also in the provider's firewall). Then:
 
-    ./playserver-linux-amd64
+    ./duumviri-server-linux-amd64
 
-On first start it writes a password to `playserver.password`. Hosts need it; guests only need the
-game's code. `playserver.service` is a systemd unit, with install commands at its top.
+On first start it writes a password to `duumviri-server.password`. Hosts need it; guests only need the
+game's code. `duumviri-server.service` is a systemd unit, with install commands at its top.
 `--help` lists the limits. The defaults: 16 games, 4 guests each, 1 MiB/s relayed per game,
 silent players forgotten after 60 s. It stores nothing else and logs no passwords, codes or
 game data (it does log players' addresses).
@@ -36,7 +44,7 @@ and with a low `--max-relays` a path still in use can lose its port.
 
     ./build-server.sh OUTPUT_DIRECTORY
 
-Go 1.26 or later. Static binaries for Linux amd64 and arm64 and Windows amd64.
+Go 1.26 or later. Static binaries for Linux, macOS and Windows, each amd64 and arm64.
 
 ## Trying a connection (one command each side)
 
@@ -70,3 +78,7 @@ Interruptions and a blocked direct path are imitated by the client dropping its 
 | golang.org/x/crypto (server) | see go.mod | BSD-3-Clause |
 | libjuice (client) | 1.7.6, commit 9924b454794e00237192c799b7d07d9c7b00af2e | Mozilla Public License 2.0 |
 | KCP (client, in `client/kcp/`) | 1.7.1, commit 8004f7eba5d1bf33f0691eef5f887f2cd3140cb5 | MIT |
+
+## Licence
+
+AGPL-3.0, like the game. See `LICENSE`; the parts above keep their own licences.

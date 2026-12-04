@@ -1,4 +1,4 @@
-// Play server for Augustus co-op: introduces two games and gives them STUN and TURN.
+// Play server for Duumviri co-op: introduces two games and gives them STUN and TURN.
 // Phase 0 prototype. One UDP port, one static binary, nothing stored but the password.
 // It logs no passwords, codes or payloads.
 package main
@@ -44,7 +44,7 @@ func main() {
 	bind := flag.String("bind", "0.0.0.0", "IPv4 address to listen on")
 	port := flag.Int("port", 7734, "the one UDP port")
 	passwordFile := flag.String("password-file", "", "password for hosting; made if it does not exist "+
-		"(default: $CREDENTIALS_DIRECTORY/password, else playserver.password)")
+		"(default: $CREDENTIALS_DIRECTORY/password, else duumviri-server.password)")
 	relayPorts := flag.String("relay-ports", "", "LOW-HIGH: relay through real UDP ports, as ordinary TURN "+
 		"does (default: relay inside the server, no further ports)")
 	publicIP := flag.String("public-ip", "", "with --relay-ports: the address players reach this server at "+
@@ -84,7 +84,7 @@ func main() {
 		if dir := os.Getenv("CREDENTIALS_DIRECTORY"); dir != "" {
 			opts.passwordFile = filepath.Join(dir, "password")
 		} else {
-			opts.passwordFile = "playserver.password"
+			opts.passwordFile = "duumviri-server.password"
 		}
 	}
 	password, err := readPassword(opts.passwordFile)

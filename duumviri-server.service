@@ -1,0 +1,30 @@
+# systemd unit for the play server.
+#   install -m 755 duumviri-server-linux-amd64 /usr/local/bin/duumviri-server
+#   install -d -m 700 /etc/duumviri-server
+#   head -c 18 /dev/urandom | base64 > /etc/duumviri-server/password; chmod 600 /etc/duumviri-server/password
+#   install -m 644 duumviri-server.service /etc/systemd/system/
+#   systemctl daemon-reload; systemctl enable --now duumviri-server
+[Unit]
+Description=Duumviri co-op play server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/duumviri-server --port 7734
+LoadCredential=password:/etc/duumviri-server/password
+DynamicUser=yes
+Restart=on-failure
+RestartSec=2
+MemoryMax=256M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_NETLINK AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

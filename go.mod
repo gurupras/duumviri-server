@@ -1,4 +1,4 @@
-module playserver
+module github.com/gurupras/duumviri-server
 
 go 1.26.0
 
