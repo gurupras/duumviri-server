@@ -32,6 +32,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"log"
 	"net"
 	"sync"
@@ -70,7 +71,22 @@ const (
 	maxForward    = 1200
 	cookieSeconds = 60
 	maxTracked    = 4096
+
+	maxReadErrors   = 100
+	proofTime       = time.Minute // for a guest to be let in by the host
+	maxPeers        = 128         // peer addresses the players at one address may name
+	stunRate        = 30          // STUN and TURN requests a second from one player's address
+	stunBurst       = 120
+	strangerRate    = 20 // and from an address that has not joined anything
+	strangerBurst   = 40
+	allStrangers    = 100 // all such addresses together
+	allStrangerPeak = 200
 )
+
+// rateBucket limits bytes a second, with room for a short burst.
+func rateBucket(rate int, now time.Time) *bucket {
+	return newBucket(float64(rate), float64(max(rate/4, 65536)), now)
+}
 
 type bucket struct {
 	rate, burst, level float64
@@ -100,6 +116,7 @@ type member struct {
 	number   uint32 // 0: the host
 	ident    [16]byte
 	address  *net.UDPAddr
+	joined   time.Time
 	token    [8]byte
 	user     string // TURN credentials, good once admitted and until the member is gone
 	password string
@@ -126,6 +143,11 @@ type tryKey struct {
 	ip   string
 }
 
+type miss struct {
+	room uint16
+	when time.Time
+}
+
 type service struct {
 	mu        sync.Mutex
 	socket    *net.UDPConn
@@ -141,6 +163,10 @@ type service struct {
 	tries     map[tryKey]*bucket
 	virtual   map[int]*virtualRelay // by port of the virtual address
 	strangers *bucket
+	stun      map[string]*bucket         // STUN and TURN requests, by IP address
+	misses    map[string]miss            // by IP address: the last guess at a room that was not there
+	peers     map[string]map[string]bool // by IP address: the peer addresses named from it
+	total     *bucket                    // all relaying, nil: no limit
 	nextPort  int
 	relayed   uint64
 	dropped   uint64
@@ -169,7 +195,13 @@ func newService(socket *net.UDPConn, password []byte, opts options) *service {
 		tries:     map[tryKey]*bucket{},
 		virtual:   map[int]*virtualRelay{},
 		nextPort:  firstVirtualPort,
-		strangers: newBucket(20, 40, time.Now()),
+		strangers: newBucket(allStrangers, allStrangerPeak, time.Now()),
+		stun:      map[string]*bucket{},
+		misses:    map[string]miss{},
+		peers:     map[string]map[string]bool{},
+	}
+	if opts.totalRate > 0 {
+		s.total = rateBucket(opts.totalRate, time.Now())
 	}
 	randomBytes(s.cookieKey)
 	return s
@@ -179,44 +211,109 @@ func newService(socket *net.UDPConn, password []byte, opts options) *service {
 type sharedPort struct {
 	*net.UDPConn
 	service *service
+	errors  int // reads that failed in a row
 }
 
+// ReadFrom returns an error only once the socket is closed: pion stops listening for good at any,
+// and one bad datagram can cause one. A socket that only fails ends the program, to be restarted.
 func (p *sharedPort) ReadFrom(buffer []byte) (int, net.Addr, error) {
 	for {
 		n, address, err := p.UDPConn.ReadFromUDP(buffer)
 		if err != nil {
-			return n, address, err
+			if errors.Is(err, net.ErrClosed) {
+				return n, address, err
+			}
+			if p.errors++; p.errors > maxReadErrors {
+				log.Fatalf("cannot read from the socket: %v", err)
+			}
+			time.Sleep(10 * time.Millisecond)
+			continue
 		}
+		p.errors = 0
 		if n > 0 && buffer[0] == magic {
 			p.service.handle(buffer[:n], address)
-		} else if p.service.stunAllowed(address) {
+		} else if p.service.stunAllowed(buffer[:n], address) {
 			p.service.forgetAbandoned(buffer[:n], address)
 			return n, address, nil
 		}
 	}
 }
 
-// stunAllowed limits STUN and TURN from addresses that have not joined anything: pion answers
-// them, so with a forged source they could be used against someone else. Players join before
-// they use either, so all strangers together get a small allowance. It is not nothing, because
-// some networks give a player's second socket another public address.
-func (s *service) stunAllowed(address *net.UDPAddr) bool {
+// stunAllowed limits STUN and TURN. Requests make pion work and remember things, so a player's
+// address gets a generous number a second; what is relayed is not a request and is limited by the
+// bandwidth instead. Addresses that have not joined anything get little, each and together: pion
+// answers them, so with a forged source they could be used against someone else. Players join
+// before they use either. It is not nothing, because some networks give a player's second socket
+// another public address.
+func (s *service) stunAllowed(packet []byte, address *net.UDPAddr) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.addresses[address.IP.String()] > 0 || s.strangers.take(1, time.Now())
+	ip, now := address.IP.String(), time.Now()
+	if s.addresses[ip] > 0 {
+		return !isRequest(packet) || take(s.stun, ip, stunRate, stunBurst, now)
+	}
+	return take(s.stun, ip, strangerRate, strangerBurst, now) && s.strangers.take(1, now)
+}
+
+func isRequest(packet []byte) bool {
+	// a STUN message starts with two zero bits, and its class bits are 0 for a request
+	return len(packet) >= 20 && packet[0]&0xc1 == 0 && packet[1]&0x10 == 0
+}
+
+// take takes one from the bucket of that key, which it makes if needed. A full table forgets
+// another to make room, so that filling it stops nobody.
+func take[K comparable](table map[K]*bucket, key K, perSecond, burst float64, now time.Time) bool {
+	b := table[key]
+	if b == nil {
+		for other := range table {
+			if len(table) < maxTracked {
+				break
+			}
+			delete(table, other)
+		}
+		b = newBucket(perSecond, burst, now)
+		table[key] = b
+	}
+	return b.take(1, now)
 }
 
 func (s *service) allow(kind, ip string, perMinute, burst float64, now time.Time) bool {
-	key := tryKey{kind, ip}
-	b := s.tries[key]
-	if b == nil {
-		if len(s.tries) >= maxTracked {
-			return false
-		}
-		b = newBucket(perMinute/60, burst, now)
-		s.tries[key] = b
+	return take(s.tries, tryKey{kind, ip}, perMinute/60, burst, now)
+}
+
+// mayGuess says whether this address may try that room now. One that was not there costs the
+// address a wait before it can try another; asking for the same one again tells it nothing new.
+func (s *service) mayGuess(ip string, number uint16, now time.Time) bool {
+	last, missed := s.misses[ip]
+	return !missed || last.room == number || now.Sub(last.when) >= s.opts.guessInterval
+}
+
+func (s *service) missed(ip string, number uint16, now time.Time) {
+	if s.opts.guessInterval <= 0 {
+		return
 	}
-	return b.take(1, now)
+	last, missed := s.misses[ip]
+	if missed && last.room == number && now.Sub(last.when) < s.opts.guessInterval {
+		return
+	}
+	for other := range s.misses {
+		if missed || len(s.misses) < maxTracked {
+			break
+		}
+		delete(s.misses, other)
+	}
+	s.misses[ip] = miss{number, now}
+}
+
+// roomsFrom counts the games hosted from an address.
+func (s *service) roomsFrom(ip net.IP) int {
+	count := 0
+	for _, r := range s.rooms {
+		if r.host.address.IP.Equal(ip) {
+			count++
+		}
+	}
+	return count
 }
 
 func (s *service) send(address *net.UDPAddr, kind byte, body ...[]byte) {
@@ -271,7 +368,7 @@ func (s *service) member(token []byte, address *net.UDPAddr) *member {
 }
 
 func (s *service) newMember(r *room, number uint32, ident []byte, address *net.UDPAddr, now time.Time) *member {
-	m := &member{room: r, number: number, ident: [16]byte(ident), address: address, heard: now,
+	m := &member{room: r, number: number, ident: [16]byte(ident), address: address, heard: now, joined: now,
 		forwards: newBucket(50, 100, now)}
 	randomBytes(m.token[:])
 	var secret [24]byte
@@ -288,6 +385,7 @@ func (s *service) countAddress(address *net.UDPAddr, change int) {
 	ip := address.IP.String()
 	if s.addresses[ip] += change; s.addresses[ip] <= 0 {
 		delete(s.addresses, ip)
+		delete(s.peers, ip)
 	}
 }
 
@@ -332,11 +430,23 @@ func (s *service) housekeeping() {
 		for _, m := range s.tokens {
 			if !m.gone && now.Sub(m.heard) > s.opts.idle {
 				s.dropMember(m, "silent")
+			} else if !m.gone && m.number != 0 && !m.admitted && now.Sub(m.joined) > proofTime {
+				s.dropMember(m, "never let in")
 			}
 		}
 		for key, b := range s.tries {
 			if now.Sub(b.then) > 2*time.Minute {
 				delete(s.tries, key)
+			}
+		}
+		for ip, b := range s.stun {
+			if now.Sub(b.then) > 2*time.Minute {
+				delete(s.stun, ip)
+			}
+		}
+		for ip, last := range s.misses {
+			if now.Sub(last.when) >= s.opts.guessInterval {
+				delete(s.misses, ip)
 			}
 		}
 		if !now.Before(nextReport) {
@@ -399,7 +509,7 @@ func u64(v uint64) []byte { return binary.BigEndian.AppendUint64(nil, v) }
 
 func (s *service) onHost(body []byte, address *net.UDPAddr, now time.Time) {
 	cookie, number := body[:16], binary.BigEndian.Uint16(body[16:])
-	ident, serverIP, mac := body[18:34], body[34:38], body[38:54]
+	ident, mac := body[18:34], body[38:54]
 	if !s.cookieOK(cookie, address, now) {
 		return
 	}
@@ -416,10 +526,6 @@ func (s *service) onHost(body []byte, address *net.UDPAddr, now time.Time) {
 		s.send(address, msgError, []byte{code})
 		return
 	}
-	if s.opts.relayMin != 0 && s.publicIP == nil {
-		s.publicIP = net.IP(append([]byte(nil), serverIP...))
-		log.Printf("relay address taken from the first host: %s", s.publicIP)
-	}
 	var r *room
 	for _, other := range s.rooms {
 		if other.host.ident == [16]byte(ident) {
@@ -433,6 +539,10 @@ func (s *service) onHost(body []byte, address *net.UDPAddr, now time.Time) {
 			s.send(address, msgError, []byte{errFull})
 			return
 		}
+		if s.opts.maxRoomsPerAddress > 0 && s.roomsFrom(address.IP) >= s.opts.maxRoomsPerAddress {
+			s.send(address, msgError, []byte{errTooMany})
+			return
+		}
 		for number >= numRooms || s.rooms[number] != nil {
 			var random [2]byte
 			randomBytes(random[:])
@@ -440,7 +550,7 @@ func (s *service) onHost(body []byte, address *net.UDPAddr, now time.Time) {
 		}
 		r = &room{number: number, guests: map[uint32]*member{}, nextMember: 1}
 		if s.opts.rate > 0 {
-			r.bandwidth = newBucket(float64(s.opts.rate), float64(max(s.opts.rate/4, 65536)), now)
+			r.bandwidth = rateBucket(s.opts.rate, now)
 		}
 		r.host = s.newMember(r, 0, ident, address, now)
 		s.rooms[number] = r
@@ -466,13 +576,34 @@ func (s *service) onJoin(body []byte, address *net.UDPAddr, now time.Time) {
 	if guest != nil {
 		s.moveMember(guest, address, now)
 	} else {
-		if !s.allow("join", address.IP.String(), float64(s.opts.joinTries), float64(s.opts.joinTries), now) {
+		ip := address.IP.String()
+		if !s.mayGuess(ip, number, now) ||
+			!s.allow("join", ip, float64(s.opts.joinTries), float64(s.opts.joinTries), now) {
 			s.send(address, msgError, []byte{errTooMany})
 			return
 		}
 		if r == nil {
+			s.missed(ip, number, now)
 			s.send(address, msgNoHost, u16(number))
 			return
+		}
+		if s.opts.maxGuestsPerAddress > 0 {
+			var same, idle []*member
+			for _, other := range r.guests {
+				if other.address.IP.Equal(address.IP) {
+					same = append(same, other)
+					if !other.admitted && now.Sub(other.heard) > 5*time.Second {
+						idle = append(idle, other)
+					}
+				}
+			}
+			if len(same) >= s.opts.maxGuestsPerAddress {
+				if len(idle) == 0 {
+					s.send(address, msgError, []byte{errTooMany})
+					return
+				}
+				s.dropMember(idle[0], "replaced")
+			}
 		}
 		if len(r.guests) >= s.opts.maxGuests {
 			// the quietest guest that was never let in makes way, so strangers cannot hold the room
@@ -512,7 +643,7 @@ func (s *service) onForward(body []byte, address *net.UDPAddr, now time.Time) {
 		return
 	}
 	m.heard = now
-	if target, number := other(m, binary.BigEndian.Uint32(body[8:])); target != nil {
+	if target, number := other(m, binary.BigEndian.Uint32(body[8:])); target != nil && s.spend(m.room, len(body)-12) {
 		s.send(target.address, msgForward, u32(number), body[12:])
 	}
 }

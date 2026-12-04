@@ -31,6 +31,7 @@ type options struct {
 	maxGuests    int
 	maxRelays    int
 	rate         int
+	totalRate    int
 	joinTries    int
 	idle         time.Duration
 	report       time.Duration
@@ -38,6 +39,10 @@ type options struct {
 	relayMax     uint16
 	publicIP     net.IP
 	passwordFile string
+
+	maxRoomsPerAddress  int
+	maxGuestsPerAddress int
+	guessInterval       time.Duration
 }
 
 func main() {
@@ -47,13 +52,20 @@ func main() {
 		"(default: $CREDENTIALS_DIRECTORY/password, else duumviri-server.password)")
 	relayPorts := flag.String("relay-ports", "", "LOW-HIGH: relay through real UDP ports, as ordinary TURN "+
 		"does (default: relay inside the server, no further ports)")
-	publicIP := flag.String("public-ip", "", "with --relay-ports: the address players reach this server at "+
-		"(default: the one the first host used)")
+	publicIP := flag.String("public-ip", "", "with --relay-ports: the IPv4 address players reach this "+
+		"server at, which that needs")
 	opts := options{}
 	flag.IntVar(&opts.maxRooms, "max-rooms", 16, "games hosted at once")
 	flag.IntVar(&opts.maxGuests, "max-guests", 4, "guests per game")
 	flag.IntVar(&opts.maxRelays, "max-relays", 8, "TURN allocations per player")
 	flag.IntVar(&opts.rate, "rate", 1024*1024, "relayed bytes a second per game, 0: no limit")
+	flag.IntVar(&opts.totalRate, "total-rate", 0, "relayed bytes a second for all games together, 0: no limit")
+	flag.IntVar(&opts.maxRoomsPerAddress, "max-rooms-per-address", 2, "games hosted at once from one "+
+		"address, 0: no limit")
+	flag.IntVar(&opts.maxGuestsPerAddress, "max-guests-per-address", 2, "guests in one game from one "+
+		"address, 0: no limit")
+	flag.DurationVar(&opts.guessInterval, "guess-interval", 5*time.Second, "an address that asks for a "+
+		"game that is not there waits this long before asking for another, 0: no wait")
 	flag.IntVar(&opts.joinTries, "join-tries", 30, "new joins a minute per address")
 	flag.DurationVar(&opts.idle, "idle", 60*time.Second, "forget a silent player after this")
 	flag.DurationVar(&opts.report, "report", time.Minute, "time between status lines")
@@ -77,6 +89,13 @@ func main() {
 		if opts.publicIP = net.ParseIP(*publicIP).To4(); opts.publicIP == nil {
 			log.Fatal("--public-ip needs an IPv4 address")
 		}
+	}
+
+	if *relayPorts != "" && opts.publicIP == nil {
+		log.Fatal("--relay-ports needs --public-ip")
+	}
+	if opts.maxRelays < 1 {
+		log.Fatal("--max-relays needs to be at least 1")
 	}
 
 	opts.passwordFile = *passwordFile

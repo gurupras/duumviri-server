@@ -22,8 +22,25 @@ Open UDP port 7734, in your provider's firewall too. Then run:
 
 On first start it writes a password to `duumviri-server.password`. Hosts need it; guests only need the
 game's code. `duumviri-server.service` is a systemd unit, with install commands at its top.
-`--help` lists the limits. By default it allows 16 games with 4 guests each, relays 1 MiB/s per
-game and forgets a player who has been silent for 60 s. It stores nothing else. It logs players'
+`--help` lists the limits. These are the main ones, with their defaults:
+
+| option | default | what it limits |
+| --- | --- | --- |
+| `--max-rooms` | 16 | games hosted at once (at most 1024) |
+| `--max-rooms-per-address` | 2 | games hosted at once from one address |
+| `--max-guests` | 4 | guests per game |
+| `--max-guests-per-address` | 2 | guests in one game from one address |
+| `--guess-interval` | 5s | an address that asks for a game that is not there waits this long before asking for another |
+| `--join-tries` | 30 | new joins a minute from one address |
+| `--rate` | 1048576 | relayed bytes a second per game |
+| `--total-rate` | 0 | relayed bytes a second for all games together |
+
+For `--rate`, `--total-rate`, `--guess-interval` and the two limits per address, 0 means no limit.
+For example, `--total-rate 4194304` keeps all relaying under 4 MiB/s in each direction. A guest who
+has not been let in after a minute is dropped, and so is a player who has been silent for 60 s.
+Players who share one public address, as behind some providers' NAT, share the limits per address.
+
+It stores nothing else. It logs players'
 addresses, but no passwords, codes or game data.
 
 Relaying happens inside the program. A relayed player gets an address that exists nowhere, and
@@ -32,8 +49,8 @@ other ports and cannot be used to send anything to third parties. It also does n
 its public address: behind a cloud provider's NAT, forwarding the UDP port is enough.
 
 With `--relay-ports LOW-HIGH`, every allocation gets a real UDP port, as on an ordinary TURN
-server. That range must then be open too, and the server must know its public address. Give it
-with `--public-ip`, or the server takes the address the first host reached it at.
+server. That range must then be open too, and the server must be told its public address with
+`--public-ip`.
 The client does not give ports back when it changes path, so a player can hold up to `--max-relays`
 (8) of them until leaving: count 16 for a game of two. With fewer ports a second game may get none,
 and with a low `--max-relays` a path still in use can lose its port.

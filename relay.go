@@ -117,12 +117,19 @@ func (r *virtualRelay) WriteTo(data []byte, to net.Addr) (int, error) {
 	return len(data), nil
 }
 
-// spend takes relayed bytes from a game's allowance, with s.mu held.
+// spend takes relayed bytes from a game's allowance and the server's, with s.mu held.
 func (s *service) spend(r *room, size int) bool {
-	if r.bandwidth != nil && !r.bandwidth.take(float64(size), time.Now()) {
+	now := time.Now()
+	if (r.bandwidth != nil && !r.bandwidth.has(float64(size), now)) ||
+		(s.total != nil && !s.total.has(float64(size), now)) {
 		r.dropped++
 		s.dropped++
 		return false
+	}
+	for _, b := range []*bucket{r.bandwidth, s.total} {
+		if b != nil {
+			b.take(float64(size), now)
+		}
 	}
 	r.relayed += uint64(size)
 	s.relayed += uint64(size)
@@ -155,7 +162,7 @@ func (r *socketRelay) Close() error {
 
 func (r *socketRelay) WriteTo(data []byte, to net.Addr) (int, error) {
 	r.service.mu.Lock()
-	ok := r.service.spend(r.owner.room, len(data))
+	ok := r.service.mayReach(to) && r.service.spend(r.owner.room, len(data))
 	r.service.mu.Unlock()
 	if !ok {
 		return len(data), nil
@@ -210,25 +217,42 @@ func (s *service) forgetAbandoned(packet []byte, from *net.UDPAddr) {
 	}
 }
 
-// permit decides which peers a player may name. Inside the server any may be named, as nothing
-// but the other side of the game can be reached. With real ports: only the addresses of players
-// of the same game, and the server itself.
+// permit decides which peers a player may name. Each one named costs pion memory, so those from
+// one address are counted. Inside the server any may be named, as nothing but the other side of the
+// game can be reached. With real ports: only the addresses of players of the same game, and the
+// server itself.
 func (s *service) permit(client net.Addr, peer net.IP) bool {
-	if s.opts.relayMin == 0 {
-		return true
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	from, ok := client.(*net.UDPAddr)
-	if !ok {
+	if !ok || (s.opts.relayMin != 0 && !s.sameGame(from.IP, peer)) {
 		return false
 	}
+	ip := from.IP.String()
+	named := s.peers[ip]
+	if named == nil {
+		if len(s.peers) >= maxTracked {
+			return false
+		}
+		named = map[string]bool{}
+		s.peers[ip] = named
+	}
+	if !named[peer.String()] {
+		if len(named) >= maxPeers {
+			return false
+		}
+		named[peer.String()] = true
+	}
+	return true
+}
+
+func (s *service) sameGame(from, peer net.IP) bool {
 	for _, r := range s.rooms {
 		members := []*member{r.host}
 		for _, guest := range r.guests {
 			members = append(members, guest)
 		}
-		if !slices.ContainsFunc(members, func(m *member) bool { return m.address.IP.Equal(from.IP) }) {
+		if !slices.ContainsFunc(members, func(m *member) bool { return m.address.IP.Equal(from) }) {
 			continue
 		}
 		if peer.Equal(s.publicIP) ||
@@ -237,6 +261,13 @@ func (s *service) permit(client net.Addr, peer net.IP) bool {
 		}
 	}
 	return false
+}
+
+// mayReach keeps a real relay port from sending to anything else the server itself listens on.
+func (s *service) mayReach(to net.Addr) bool {
+	address, ok := to.(*net.UDPAddr)
+	return ok && (!address.IP.Equal(s.publicIP) ||
+		(address.Port >= int(s.opts.relayMin) && address.Port <= int(s.opts.relayMax)))
 }
 
 type relayGenerator struct {
