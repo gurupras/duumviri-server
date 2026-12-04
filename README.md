@@ -1,41 +1,39 @@
 # duumviri-server
 
 The play server for [Duumviri](https://github.com/gurupras/duumviri), two-player co-op for
-Caesar III: one static program that two players' games point at.
+Caesar III. It is one static program that both players' games connect to.
 
-**Status: prototype.** The released game does not use it yet: today players connect by address.
-The server runs and has been tried with the test client in `client/`. Nothing between the games is
-encrypted yet.
+It is a prototype. The released game does not use it yet, and players connect by address. The
+server has been tried with the test client in `client/`, which does not encrypt anything between
+the two sides.
 
-It
-
-- keeps rooms named by the start of a game's code and passes messages between the two sides,
-- is their STUN and TURN server ([pion/turn](https://github.com/pion/turn), MIT), with
-  credentials it makes itself once the host has let a guest in. There are no accounts.
+The server keeps rooms named by the start of a game's code and passes messages between the two
+sides. It is also their STUN and TURN server ([pion/turn](https://github.com/pion/turn), MIT), with
+credentials it makes itself once the host has let a guest in. There are no accounts.
 
 Builds for Linux, macOS and Windows are on the
 [releases page](https://github.com/gurupras/duumviri-server/releases).
 
 ## Running a server
 
-Open **one UDP port, 7734** (also in the provider's firewall). Then:
+Open UDP port 7734, in your provider's firewall too. Then run:
 
     ./duumviri-server-linux-amd64
 
 On first start it writes a password to `duumviri-server.password`. Hosts need it; guests only need the
 game's code. `duumviri-server.service` is a systemd unit, with install commands at its top.
-`--help` lists the limits. The defaults: 16 games, 4 guests each, 1 MiB/s relayed per game,
-silent players forgotten after 60 s. It stores nothing else and logs no passwords, codes or
-game data (it does log players' addresses).
+`--help` lists the limits. By default it allows 16 games with 4 guests each, relays 1 MiB/s per
+game and forgets a player who has been silent for 60 s. It stores nothing else. It logs players'
+addresses, but no passwords, codes or game data.
 
-Relaying happens inside the program: a relayed player gets an address that exists nowhere, and
-only the other side of the same game can be reached through it. So the server needs no further
-ports, cannot be used to send anything to third parties, and need not know its public address
-(behind a cloud provider's NAT, just forward the UDP port).
+Relaying happens inside the program. A relayed player gets an address that exists nowhere, and
+only the other side of the same game can be reached through it. The server therefore needs no
+other ports and cannot be used to send anything to third parties. It also does not need to know
+its public address: behind a cloud provider's NAT, forwarding the UDP port is enough.
 
-`--relay-ports LOW-HIGH` instead gives every allocation a real UDP port, as an ordinary TURN server
-does. Then that range must be open too, and the server must know its public address: `--public-ip`,
-or else it takes the address the first host reached it at.
+With `--relay-ports LOW-HIGH`, every allocation gets a real UDP port, as on an ordinary TURN
+server. That range must then be open too, and the server must know its public address. Give it
+with `--public-ip`, or the server takes the address the first host reached it at.
 The client does not give ports back when it changes path, so a player can hold up to `--max-relays`
 (8) of them until leaving: count 16 for a game of two. With fewer ports a second game may get none,
 and with a low `--max-relays` a path still in use can lose its port.
@@ -46,9 +44,9 @@ and with a low `--max-relays` a path still in use can lose its port.
 
 Go 1.26 or later. Static binaries for Linux, macOS and Windows, each amd64 and arm64.
 
-## Trying a connection (one command each side)
+## Trying a connection
 
-Build the client (libjuice is fetched, not kept here):
+Build the client. The first script fetches libjuice, which is not kept in this repository.
 
     client/fetch-libjuice.sh /tmp/libjuice
     client/build.sh /tmp/libjuice OUT                  # Linux
@@ -63,11 +61,12 @@ Guest:
 
     ppclient join SERVER CODE
 
-The guest runs the tests, about 6 minutes (`--quick`: about 2), and writes `ppclient-report.txt`;
-the host gets a copy on its screen. Lines start with the question of the plan they answer:
-Q1 connecting, Q2 changing between direct and relayed, Q3 staying alive, Q4 delay and
+The guest runs the tests, which take about 6 minutes (about 2 with `--quick`), and writes
+`ppclient-report.txt`. The host sees a copy on its screen. Each line starts with a label for what
+was tested: Q1 connecting, Q2 changing between direct and relayed, Q3 staying alive, Q4 delay and
 throughput, Q5 stalls without a network thread. `--relay-only` never tries a direct path,
-`--restart` also asks for the server to be restarted, `--soak 3600` adds an hour of light traffic.
+`--restart` also asks for the server to be restarted, and `--soak 3600` adds an hour of light
+traffic.
 
 Interruptions and a blocked direct path are imitated by the client dropping its own packets.
 
@@ -82,4 +81,4 @@ Interruptions and a blocked direct path are imitated by the client dropping its 
 
 ## Licence
 
-AGPL-3.0, like the game. See `LICENSE`; the parts above keep their own licences.
+AGPL-3.0, like the game. See `LICENSE`. The parts above keep their own licences.
