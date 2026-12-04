@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"net"
 	"testing"
 	"time"
@@ -167,5 +168,49 @@ func TestRealPortsReachOnlyTheirRange(t *testing.T) {
 	s.publicIP = s.opts.publicIP
 	if s.publicIP == nil || s.mayReach(at(9, 22)) || !s.mayReach(at(9, 50000)) || !s.mayReach(at(8, 22)) {
 		t.Fatal("the server's own ports")
+	}
+}
+
+func TestFailedJoins(t *testing.T) {
+	s := testService(t, options{maxRooms: 16, maxGuests: 4, maxFailedJoins: 3, joinTries: 100})
+	now := time.Now()
+	host(s, at(2, 5000), 1, now)
+	var r *room
+	for _, one := range s.rooms {
+		r = one
+	}
+	attacker, partner := at(3, 6000), at(4, 6000)
+	enter := func(address *net.UDPAddr, ident byte) *member {
+		before := r.nextMember
+		join(s, address, r.number, ident, now)
+		return r.guests[before]
+	}
+	for i := range byte(3) {
+		guest := enter(attacker, i+1)
+		if guest == nil {
+			t.Fatal("refused too soon, at join", i+1)
+		}
+		join(s, attacker, r.number, i+1, now) // the same guest asking again counts once
+		s.dropMember(guest, "left")
+	}
+	if enter(attacker, 4) != nil {
+		t.Fatal("a fourth join without being let in")
+	}
+	// let in, an address starts afresh
+	for i := range byte(6) {
+		guest := enter(partner, 10+i)
+		if guest == nil {
+			t.Fatal("the partner was refused at join", i+1)
+		}
+		body := make([]byte, 128)
+		copy(body, r.host.token[:])
+		copy(body[8:], u32(guest.number))
+		binary.BigEndian.PutUint64(body[12:], uint64(i)+1)
+		copy(body[20:], s.mac([]byte{msgAdmit}, body[:20]))
+		s.onAdmit(body, r.host.address, now)
+		if !guest.admitted {
+			t.Fatal("not admitted")
+		}
+		s.dropMember(guest, "left")
 	}
 }

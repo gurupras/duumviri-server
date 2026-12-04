@@ -27,18 +27,19 @@ import (
 const realm = "augustus"
 
 type options struct {
-	maxRooms     int
-	maxGuests    int
-	maxRelays    int
-	rate         int
-	totalRate    int
-	joinTries    int
-	idle         time.Duration
-	report       time.Duration
-	relayMin     uint16
-	relayMax     uint16
-	publicIP     net.IP
-	passwordFile string
+	maxRooms       int
+	maxGuests      int
+	maxRelays      int
+	rate           int
+	totalRate      int
+	joinTries      int
+	maxFailedJoins int
+	idle           time.Duration
+	report         time.Duration
+	relayMin       uint16
+	relayMax       uint16
+	publicIP       net.IP
+	passwordFile   string
 
 	maxRoomsPerAddress  int
 	maxGuestsPerAddress int
@@ -67,6 +68,8 @@ func main() {
 	flag.DurationVar(&opts.guessInterval, "guess-interval", 5*time.Second, "an address that asks for a "+
 		"game that is not there waits this long before asking for another, 0: no wait")
 	flag.IntVar(&opts.joinTries, "join-tries", 30, "new joins a minute per address")
+	flag.IntVar(&opts.maxFailedJoins, "max-failed-joins", 3, "times one address may join a game "+
+		"without being let in by its host, 0: no limit")
 	flag.DurationVar(&opts.idle, "idle", 60*time.Second, "forget a silent player after this")
 	flag.DurationVar(&opts.report, "report", time.Minute, "time between status lines")
 	debug := flag.Bool("debug", false, "also log what the TURN part does")

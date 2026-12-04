@@ -46,7 +46,7 @@
 #define PROGRAM_VERSION "phase0-2"
 #define DEFAULT_PORT 7734
 #define SERVER_MAGIC 0xc5
-#define SERVER_VERSION 1
+#define SERVER_VERSION 2
 
 enum { SM_HELLO = 1, SM_COOKIE, SM_HOST, SM_ROOM, SM_JOIN, SM_JOINED, SM_NO_HOST, SM_FORWARD, SM_ADMIT,
     SM_ADMITTED, SM_KEEP, SM_KEPT, SM_LEAVE, SM_ERROR };
@@ -1146,8 +1146,9 @@ static void handle_server(const uint8_t *p, size_t size)
     size -= 4;
     if (type == SM_ERROR && size >= 1) {
         if (d.server_error != body[0]) {
-            const char *text[] = { "?", "wrong password", "server full", "too many tries", "other version" };
-            say("the server refused: %s", body[0] <= 4 ? text[body[0]] : "?");
+            const char *text[] = { "?", "wrong password", "server full", "too many tries", "other version",
+                "joined this game too often" };
+            say("the server refused: %s", body[0] <= 5 ? text[body[0]] : "?");
         }
         d.server_error = body[0];
         return;
@@ -2053,13 +2054,13 @@ static void finish_guest(const char *report_file)
     leave();
 }
 
-// codes: two characters of room, four of secret
+// codes: three characters of room, four of secret
 
 static const char ALPHABET[] = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
 static int parse_code(const char *text)
 {
-    int values[6], count = 0;
+    int values[7], count = 0;
     for (; *text; text++) {
         char c = *text;
         if (c == '-' || c == ' ') {
@@ -2074,28 +2075,25 @@ static int parse_code(const char *text)
             c = '1';
         }
         const char *found = strchr(ALPHABET, c);
-        if (!found || !c || count == 6) {
+        if (!found || !c || count == 7) {
             return 0;
         }
         values[count++] = (int) (found - ALPHABET);
     }
-    if (count != 6) {
+    if (count != 7) {
         return 0;
     }
-    d.room = values[0] * 32 + values[1];
+    d.room = values[0] * 1024 + values[1] * 32 + values[2];
     for (int i = 0; i < 4; i++) {
-        d.secret[i] = ALPHABET[values[2 + i]];
+        d.secret[i] = ALPHABET[values[3 + i]];
     }
     return 1;
 }
 
 static void make_code(char *out)
 {
-    char code[7];
-    code[0] = ALPHABET[(d.room / 32) % 32];
-    code[1] = ALPHABET[d.room % 32];
-    memcpy(code + 2, d.secret, 4);
-    snprintf(out, 8, "%.3s-%.3s", code, code + 3);
+    snprintf(out, 9, "%c%c%c-%.4s", ALPHABET[(d.room / 1024) % 32], ALPHABET[(d.room / 32) % 32],
+        ALPHABET[d.room % 32], d.secret);
 }
 
 static int run_host(const char *code_out, int keep)
@@ -2118,7 +2116,7 @@ static int run_host(const char *code_out, int keep)
     for (;;) {
         if (d.state == LINK_READY && d.room != room) {
             room = d.room;
-            char code[8];
+            char code[9];
             make_code(code);
             say("hosting. The code is:  %s", code);
             if (code_out) {

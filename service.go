@@ -44,7 +44,7 @@ import (
 
 const (
 	magic   = 0xc5
-	version = 1
+	version = 2
 
 	msgHello    = 1
 	msgCookie   = 2
@@ -65,8 +65,9 @@ const (
 	errFull     = 2
 	errTooMany  = 3
 	errVersion  = 4
+	errBlocked  = 5 // this address has entered the room too often without being let in
 
-	numRooms      = 1024
+	numRooms      = 32768 // three characters of a game's code
 	helloSize     = 64
 	maxForward    = 1200
 	cookieSeconds = 60
@@ -75,6 +76,7 @@ const (
 	maxReadErrors   = 100
 	proofTime       = time.Minute // for a guest to be let in by the host
 	maxPeers        = 128         // peer addresses the players at one address may name
+	maxUnproven     = 4096        // addresses a room keeps count of
 	stunRate        = 30          // STUN and TURN requests a second from one player's address
 	stunBurst       = 120
 	strangerRate    = 20 // and from an address that has not joined anything
@@ -136,6 +138,7 @@ type room struct {
 	bandwidth  *bucket // nil: no limit
 	relayed    uint64
 	dropped    uint32
+	unproven   map[string]int // by IP address: guests who entered and have not been let in since
 }
 
 type tryKey struct {
@@ -548,7 +551,7 @@ func (s *service) onHost(body []byte, address *net.UDPAddr, now time.Time) {
 			randomBytes(random[:])
 			number = binary.BigEndian.Uint16(random[:]) % numRooms
 		}
-		r = &room{number: number, guests: map[uint32]*member{}, nextMember: 1}
+		r = &room{number: number, guests: map[uint32]*member{}, nextMember: 1, unproven: map[string]int{}}
 		if s.opts.rate > 0 {
 			r.bandwidth = rateBucket(s.opts.rate, now)
 		}
@@ -587,6 +590,10 @@ func (s *service) onJoin(body []byte, address *net.UDPAddr, now time.Time) {
 			s.send(address, msgNoHost, u16(number))
 			return
 		}
+		if s.opts.maxFailedJoins > 0 && r.unproven[ip] >= s.opts.maxFailedJoins {
+			s.send(address, msgError, []byte{errBlocked})
+			return
+		}
 		if s.opts.maxGuestsPerAddress > 0 {
 			var same, idle []*member
 			for _, other := range r.guests {
@@ -623,10 +630,22 @@ func (s *service) onJoin(body []byte, address *net.UDPAddr, now time.Time) {
 		guest = s.newMember(r, r.nextMember, ident, address, now)
 		r.nextMember++
 		r.guests[guest.number] = guest
+		r.count(ip)
 		log.Printf("room %d: guest %d from %s", number, guest.number, address)
 	}
 	s.send(address, msgJoined, u16(number), guest.token[:], u32(guest.number), address.IP.To4(),
 		u16(uint16(address.Port)))
+}
+
+// count notes one more guest from an address who has yet to be let in.
+func (r *room) count(ip string) {
+	if _, known := r.unproven[ip]; !known && len(r.unproven) >= maxUnproven {
+		for other := range r.unproven { // any one: refusing newcomers would shut out the partner
+			delete(r.unproven, other)
+			break
+		}
+	}
+	r.unproven[ip]++
 }
 
 // other is where a message from m goes, and the member number it arrives with.
@@ -662,6 +681,7 @@ func (s *service) onAdmit(body []byte, address *net.UDPAddr, now time.Time) {
 	r.admitCount = count
 	host.heard = now
 	host.admitted, guest.admitted = true, true
+	delete(r.unproven, guest.address.IP.String())
 	for _, target := range []*member{host, guest} {
 		s.send(target.address, msgAdmitted, u32(number), []byte(target.user), []byte(target.password))
 	}

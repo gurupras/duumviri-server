@@ -26,16 +26,18 @@ game's code. `duumviri-server.service` is a systemd unit, with install commands 
 
 | option | default | what it limits |
 | --- | --- | --- |
-| `--max-rooms` | 16 | games hosted at once (at most 1024) |
+| `--max-rooms` | 16 | games hosted at once (at most 32768) |
 | `--max-rooms-per-address` | 2 | games hosted at once from one address |
 | `--max-guests` | 4 | guests per game |
 | `--max-guests-per-address` | 2 | guests in one game from one address |
 | `--guess-interval` | 5s | an address that asks for a game that is not there waits this long before asking for another |
 | `--join-tries` | 30 | new joins a minute from one address |
+| `--max-failed-joins` | 3 | times one address may join a game without its host letting it in; the host gets a new room to lift it |
 | `--rate` | 1048576 | relayed bytes a second per game |
 | `--total-rate` | 0 | relayed bytes a second for all games together |
 
-For `--rate`, `--total-rate`, `--guess-interval` and the two limits per address, 0 means no limit.
+For `--rate`, `--total-rate`, `--guess-interval`, `--max-failed-joins` and the two limits per address,
+0 means no limit.
 For example, `--total-rate 4194304` keeps all relaying under 4 MiB/s in each direction. A guest who
 has not been let in after a minute is dropped, and so is a player who has been silent for 60 s.
 Players who share one public address, as behind some providers' NAT, share the limits per address.
