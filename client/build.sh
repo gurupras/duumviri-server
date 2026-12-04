@@ -17,6 +17,7 @@ for source in ppclient.c netcut.c blake2b.c kcp/ikcp.c; do
     $cc -O2 -std=gnu11 -Wall -Wextra -Wno-unused-parameter -DJUICE_STATIC -I"$juice/include" -I"$here" \
         -c "$here/$source" -o "$out/objects/$(basename "$source" .c).o"
 done
-$cc "$out"/objects/*.o -o "$out/ppclient" -pthread
+# LDFLAGS=-static gives a program that runs on other Linux systems too
+$cc ${LDFLAGS:-} "$out"/objects/*.o -o "$out/ppclient" -pthread
 rm -rf "$out/objects"
 ls -l "$out/ppclient"

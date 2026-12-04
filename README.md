@@ -52,6 +52,7 @@ Build the client (libjuice is fetched, not kept here):
 
     client/fetch-libjuice.sh /tmp/libjuice
     client/build.sh /tmp/libjuice OUT                  # Linux
+    LDFLAGS=-static client/build.sh /tmp/libjuice OUT  # Linux, to copy to another computer
     client\build.cmd C:\path\to\libjuice OUT           # Windows, in a VS 2022 x64 command prompt
 
 Host (it asks for the server's password, then shows a code):
