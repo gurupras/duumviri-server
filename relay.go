@@ -18,12 +18,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/pion/stun/v4"
 	"github.com/pion/turn/v5"
 )
 
 const (
 	firstVirtualPort = 49152
 	virtualQueue     = 1024
+	abandonedAfter   = 5 * time.Second // a path in use is never quiet this long
 )
 
 // an address reserved for documentation, which no computer has
@@ -32,6 +34,14 @@ var virtualIP = net.IPv4(192, 0, 2, 1).To4()
 type relay interface {
 	shut()
 	lastUsed() int64
+	held() *holding
+}
+
+// holding is the player's address an allocation was made from, as host:port, and the port of the
+// address it was given. Both under service.mu.
+type holding struct {
+	client string
+	port   int
 }
 
 type datagram struct {
@@ -47,9 +57,11 @@ type virtualRelay struct {
 	closed  chan struct{}
 	done    bool // under service.mu
 	used    atomic.Int64
+	holding holding
 }
 
 func (r *virtualRelay) lastUsed() int64 { return r.used.Load() }
+func (r *virtualRelay) held() *holding  { return &r.holding }
 
 // shut must be called with service.mu held.
 func (r *virtualRelay) shut() {
@@ -127,9 +139,11 @@ type socketRelay struct {
 	service *service
 	owner   *member
 	used    atomic.Int64
+	holding holding
 }
 
 func (r *socketRelay) lastUsed() int64 { return r.used.Load() }
+func (r *socketRelay) held() *holding  { return &r.holding }
 func (r *socketRelay) shut()           { _ = r.PacketConn.Close() }
 
 func (r *socketRelay) Close() error {
@@ -148,6 +162,52 @@ func (r *socketRelay) WriteTo(data []byte, to net.Addr) (int, error) {
 	}
 	r.used.Store(time.Now().UnixNano())
 	return r.PacketConn.WriteTo(data, to)
+}
+
+// allocated notes which address an allocation was made from.
+func (s *service) allocated(client, _ net.Addr, _, userID, _ string, relayed net.Addr, _ int) {
+	address, ok := relayed.(*net.UDPAddr)
+	if !ok {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if owner := s.users[userID]; owner != nil {
+		for _, r := range owner.relays {
+			if r.held().port == address.Port {
+				r.held().client = client.String()
+			}
+		}
+	}
+}
+
+// forgetAbandoned frees an allocation whose address a new socket has taken over. Clients that
+// change path leave allocations behind, and a NAT may later give a new socket the same public
+// port, whose request pion would then refuse (437) for as long as the old one lasts. Only a socket
+// without an allocation asks for one without credentials; as that is easy to forge, an allocation
+// that has carried data lately is left alone.
+func (s *service) forgetAbandoned(packet []byte, from *net.UDPAddr) {
+	if !stun.IsMessage(packet) {
+		return
+	}
+	message := &stun.Message{Raw: append([]byte(nil), packet...)}
+	if message.Decode() != nil || message.Type != stun.NewType(stun.MethodAllocate, stun.ClassRequest) ||
+		message.Contains(stun.AttrMessageIntegrity) {
+		return
+	}
+	client := from.String()
+	before := time.Now().Add(-abandonedAfter).UnixNano()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, owner := range s.users {
+		owner.relays = slices.DeleteFunc(owner.relays, func(r relay) bool {
+			if r.held().client != client || r.lastUsed() > before {
+				return false
+			}
+			r.shut()
+			return true
+		})
+	}
 }
 
 // permit decides which peers a player may name. Inside the server any may be named, as nothing
@@ -213,6 +273,7 @@ func (g *relayGenerator) AllocatePacketConn(config turn.AllocateListenerConfig) 
 	r := &virtualRelay{service: s, owner: owner, address: &net.UDPAddr{IP: virtualIP, Port: s.nextPort},
 		queue: make(chan datagram, virtualQueue), closed: make(chan struct{})}
 	r.used.Store(time.Now().UnixNano())
+	r.holding.port = s.nextPort
 	if s.nextPort++; s.nextPort > 65535 {
 		s.nextPort = firstVirtualPort
 	}
@@ -233,6 +294,7 @@ func (g *relayGenerator) allocateSocket(owner *member) (net.PacketConn, net.Addr
 		}
 		r := &socketRelay{PacketConn: conn, service: s, owner: owner}
 		r.used.Store(time.Now().UnixNano())
+		r.holding.port = port
 		owner.relays = append(owner.relays, r)
 		return r, &net.UDPAddr{IP: s.publicIP, Port: port}, nil
 	}

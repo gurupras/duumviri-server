@@ -190,6 +190,7 @@ func (p *sharedPort) ReadFrom(buffer []byte) (int, net.Addr, error) {
 		if n > 0 && buffer[0] == magic {
 			p.service.handle(buffer[:n], address)
 		} else if p.service.stunAllowed(address) {
+			p.service.forgetAbandoned(buffer[:n], address)
 			return n, address, nil
 		}
 	}

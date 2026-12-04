@@ -109,16 +109,7 @@ func main() {
 	if *debug {
 		loggers.DefaultLogLevel = logging.LogLevelDebug
 	}
-	server, err := turn.NewServer(turn.ServerConfig{
-		Realm:         realm,
-		LoggerFactory: loggers,
-		AuthHandler:   service.authenticate,
-		PacketConnConfigs: []turn.PacketConnConfig{{
-			PacketConn:            &sharedPort{UDPConn: socket, service: service},
-			RelayAddressGenerator: &relayGenerator{service: service, bind: *bind},
-			PermissionHandler:     service.permit,
-		}},
-	})
+	server, err := newTURNServer(service, socket, *bind, loggers)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -134,6 +125,20 @@ func main() {
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	<-stop
 	_ = server.Close()
+}
+
+func newTURNServer(service *service, socket *net.UDPConn, bind string, loggers logging.LoggerFactory) (*turn.Server, error) {
+	return turn.NewServer(turn.ServerConfig{
+		Realm:         realm,
+		LoggerFactory: loggers,
+		AuthHandler:   service.authenticate,
+		EventHandler:  turn.EventHandler{OnAllocationCreated: service.allocated},
+		PacketConnConfigs: []turn.PacketConnConfig{{
+			PacketConn:            &sharedPort{UDPConn: socket, service: service},
+			RelayAddressGenerator: &relayGenerator{service: service, bind: bind},
+			PermissionHandler:     service.permit,
+		}},
+	})
 }
 
 func readPassword(path string) ([]byte, error) {
