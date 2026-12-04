@@ -1,0 +1,564 @@
+package main
+
+// The code service: rooms named by the two first characters of a game's code, and the
+// forwarding of the two games' messages. It shares the UDP port with STUN and TURN.
+//
+// Its messages are 0xC5, version, type, 0 and then the fields below (integers big-endian).
+// 0xC5 starts neither a STUN message (top bits 00) nor TURN channel data (01).
+// A request is never smaller than its reply, and nothing is sent to an address that has not
+// returned a cookie (except the cookie itself, which is smaller than the request for it).
+//
+//	HELLO    nonce[8] padding to 64          -> COOKIE nonce[8] cookie[16]
+//	HOST     cookie[16] room[2] host_id[16] server_ip[4] mac[16]
+//	                                         -> ROOM room[2] token[8] ip[4] port[2]
+//	JOIN     cookie[16] room[2] guest_id[16] padding[16]
+//	                                         -> JOINED room[2] token[8] member[4] ip[4] port[2]
+//	                                            NO_HOST room[2]
+//	FORWARD  token[8] member[4] data         -> FORWARD member[4] data         (to the other side)
+//	ADMIT    token[8] member[4] count[8] mac[16] padding[92]
+//	                                         -> ADMITTED member[4] user[16] password[32]  (to both,
+//	                                            each its own TURN credentials)
+//	KEEP     token[8] padding[24]            -> KEPT uptime_ms[4] cpu_ms[4] bytes[8] dropped[4] relays[4]
+//	LEAVE    token[8]
+//	                                            ERROR code[1]
+//
+// In FORWARD a host names the guest by member number; a guest sends 0.
+// A host's mac is BLAKE2b-128 keyed with BLAKE2b-256(password), over type + cookie + room +
+// host_id + server_ip for HOST, and over type + token + member + count for ADMIT. The count
+// must go up.
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
+	"log"
+	"net"
+	"sync"
+	"time"
+
+	"github.com/pion/turn/v5"
+	"golang.org/x/crypto/blake2b"
+)
+
+const (
+	magic   = 0xc5
+	version = 1
+
+	msgHello    = 1
+	msgCookie   = 2
+	msgHost     = 3
+	msgRoom     = 4
+	msgJoin     = 5
+	msgJoined   = 6
+	msgNoHost   = 7
+	msgForward  = 8
+	msgAdmit    = 9
+	msgAdmitted = 10
+	msgKeep     = 11
+	msgKept     = 12
+	msgLeave    = 13
+	msgError    = 14
+
+	errPassword = 1
+	errFull     = 2
+	errTooMany  = 3
+	errVersion  = 4
+
+	numRooms      = 1024
+	helloSize     = 64
+	maxForward    = 1200
+	cookieSeconds = 60
+	maxTracked    = 4096
+)
+
+type bucket struct {
+	rate, burst, level float64
+	then               time.Time
+}
+
+func newBucket(rate, burst float64, now time.Time) *bucket {
+	return &bucket{rate: rate, burst: burst, level: burst, then: now}
+}
+
+func (b *bucket) has(amount float64, now time.Time) bool {
+	b.level = min(b.burst, b.level+now.Sub(b.then).Seconds()*b.rate)
+	b.then = now
+	return b.level >= amount
+}
+
+func (b *bucket) take(amount float64, now time.Time) bool {
+	if !b.has(amount, now) {
+		return false
+	}
+	b.level -= amount
+	return true
+}
+
+type member struct {
+	room     *room
+	number   uint32 // 0: the host
+	ident    [16]byte
+	address  *net.UDPAddr
+	token    [8]byte
+	user     string // TURN credentials, good once admitted and until the member is gone
+	password string
+	heard    time.Time
+	admitted bool
+	gone     bool
+	forwards *bucket
+	relays   []relay
+}
+
+type room struct {
+	number     uint16
+	host       *member
+	guests     map[uint32]*member
+	nextMember uint32
+	admitCount uint64
+	bandwidth  *bucket // nil: no limit
+	relayed    uint64
+	dropped    uint32
+}
+
+type tryKey struct {
+	kind string
+	ip   string
+}
+
+type service struct {
+	mu        sync.Mutex
+	socket    *net.UDPConn
+	key       []byte
+	cookieKey []byte
+	opts      options
+	started   time.Time
+	publicIP  net.IP
+	rooms     map[uint16]*room
+	tokens    map[[8]byte]*member
+	users     map[string]*member
+	addresses map[string]int // members per IP address
+	tries     map[tryKey]*bucket
+	virtual   map[int]*virtualRelay // by port of the virtual address
+	strangers *bucket
+	nextPort  int
+	relayed   uint64
+	dropped   uint64
+	junk      uint64
+}
+
+func randomBytes(out []byte) {
+	if _, err := rand.Read(out); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func newService(socket *net.UDPConn, password []byte, opts options) *service {
+	key := blake2b.Sum256(password)
+	s := &service{
+		socket:    socket,
+		key:       key[:],
+		cookieKey: make([]byte, 32),
+		opts:      opts,
+		started:   time.Now(),
+		publicIP:  opts.publicIP,
+		rooms:     map[uint16]*room{},
+		tokens:    map[[8]byte]*member{},
+		users:     map[string]*member{},
+		addresses: map[string]int{},
+		tries:     map[tryKey]*bucket{},
+		virtual:   map[int]*virtualRelay{},
+		nextPort:  firstVirtualPort,
+		strangers: newBucket(20, 40, time.Now()),
+	}
+	randomBytes(s.cookieKey)
+	return s
+}
+
+// sharedPort is the one socket as pion/turn sees it: the code service's packets are taken out.
+type sharedPort struct {
+	*net.UDPConn
+	service *service
+}
+
+func (p *sharedPort) ReadFrom(buffer []byte) (int, net.Addr, error) {
+	for {
+		n, address, err := p.UDPConn.ReadFromUDP(buffer)
+		if err != nil {
+			return n, address, err
+		}
+		if n > 0 && buffer[0] == magic {
+			p.service.handle(buffer[:n], address)
+		} else if p.service.stunAllowed(address) {
+			return n, address, nil
+		}
+	}
+}
+
+// stunAllowed limits STUN and TURN from addresses that have not joined anything: pion answers
+// them, so with a forged source they could be used against someone else. Players join before
+// they use either, so all strangers together get a small allowance. It is not nothing, because
+// some networks give a player's second socket another public address.
+func (s *service) stunAllowed(address *net.UDPAddr) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.addresses[address.IP.String()] > 0 || s.strangers.take(1, time.Now())
+}
+
+func (s *service) allow(kind, ip string, perMinute, burst float64, now time.Time) bool {
+	key := tryKey{kind, ip}
+	b := s.tries[key]
+	if b == nil {
+		if len(s.tries) >= maxTracked {
+			return false
+		}
+		b = newBucket(perMinute/60, burst, now)
+		s.tries[key] = b
+	}
+	return b.take(1, now)
+}
+
+func (s *service) send(address *net.UDPAddr, kind byte, body ...[]byte) {
+	packet := []byte{magic, version, kind, 0}
+	for _, part := range body {
+		packet = append(packet, part...)
+	}
+	if _, err := s.socket.WriteToUDP(packet, address); err != nil {
+		s.dropped++
+	}
+}
+
+func (s *service) mac(parts ...[]byte) []byte {
+	h, err := blake2b.New(16, s.key)
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, part := range parts {
+		h.Write(part)
+	}
+	return h.Sum(nil)
+}
+
+func (s *service) cookie(address *net.UDPAddr, window int64) []byte {
+	h, err := blake2b.New(16, s.cookieKey)
+	if err != nil {
+		log.Fatal(err)
+	}
+	h.Write(address.IP.To4())
+	var rest [10]byte
+	binary.BigEndian.PutUint16(rest[:], uint16(address.Port))
+	binary.BigEndian.PutUint64(rest[2:], uint64(window))
+	h.Write(rest[:])
+	return h.Sum(nil)
+}
+
+func (s *service) cookieOK(cookie []byte, address *net.UDPAddr, now time.Time) bool {
+	window := now.Unix() / cookieSeconds
+	return hmac.Equal(cookie, s.cookie(address, window)) || hmac.Equal(cookie, s.cookie(address, window-1))
+}
+
+func sameAddress(a, b *net.UDPAddr) bool {
+	return a.Port == b.Port && a.IP.Equal(b.IP)
+}
+
+func (s *service) member(token []byte, address *net.UDPAddr) *member {
+	m := s.tokens[[8]byte(token)]
+	if m != nil && sameAddress(m.address, address) {
+		return m
+	}
+	return nil
+}
+
+func (s *service) newMember(r *room, number uint32, ident []byte, address *net.UDPAddr, now time.Time) *member {
+	m := &member{room: r, number: number, ident: [16]byte(ident), address: address, heard: now,
+		forwards: newBucket(50, 100, now)}
+	randomBytes(m.token[:])
+	var secret [24]byte
+	randomBytes(secret[:])
+	m.user = hex.EncodeToString(secret[:8])
+	m.password = hex.EncodeToString(secret[8:])
+	s.tokens[m.token] = m
+	s.users[m.user] = m
+	s.addresses[address.IP.String()]++
+	return m
+}
+
+func (s *service) countAddress(address *net.UDPAddr, change int) {
+	ip := address.IP.String()
+	if s.addresses[ip] += change; s.addresses[ip] <= 0 {
+		delete(s.addresses, ip)
+	}
+}
+
+func (s *service) moveMember(m *member, address *net.UDPAddr, now time.Time) {
+	s.countAddress(m.address, -1)
+	s.countAddress(address, 1)
+	m.address, m.heard = address, now
+}
+
+func (s *service) forget(m *member) {
+	m.gone = true
+	delete(s.tokens, m.token)
+	delete(s.users, m.user)
+	s.countAddress(m.address, -1)
+	for _, r := range m.relays {
+		r.shut()
+	}
+	m.relays = nil
+}
+
+func (s *service) dropMember(m *member, why string) {
+	r := m.room
+	s.forget(m)
+	if m.number != 0 {
+		delete(r.guests, m.number)
+		log.Printf("room %d: guest %d %s", r.number, m.number, why)
+		return
+	}
+	for _, guest := range r.guests {
+		s.forget(guest)
+	}
+	delete(s.rooms, r.number)
+	log.Printf("room %d: host %s, room closed", r.number, why)
+}
+
+func (s *service) housekeeping() {
+	nextReport := time.Now()
+	var reported [3]uint64
+	for range time.Tick(time.Second) {
+		s.mu.Lock()
+		now := time.Now()
+		for _, m := range s.tokens {
+			if !m.gone && now.Sub(m.heard) > s.opts.idle {
+				s.dropMember(m, "silent")
+			}
+		}
+		for key, b := range s.tries {
+			if now.Sub(b.then) > 2*time.Minute {
+				delete(s.tries, key)
+			}
+		}
+		if !now.Before(nextReport) {
+			nextReport = now.Add(s.opts.report)
+			counts := [3]uint64{s.relayed, s.dropped, s.junk}
+			if len(s.tokens) > 0 || counts != reported {
+				reported = counts
+				log.Printf("rooms %d, players %d, relayed %d bytes, dropped %d, junk %d, cpu %.1f s",
+					len(s.rooms), len(s.tokens), s.relayed, s.dropped, s.junk, float64(cpuMillis())/1000)
+			}
+		}
+		s.mu.Unlock()
+	}
+}
+
+type handler struct {
+	smallest, largest int
+	run               func(s *service, body []byte, address *net.UDPAddr, now time.Time)
+}
+
+var handlers = map[byte]handler{
+	msgHost:    {54, 54, (*service).onHost},
+	msgJoin:    {50, 50, (*service).onJoin},
+	msgForward: {13, 12 + maxForward, (*service).onForward},
+	msgAdmit:   {128, 128, (*service).onAdmit},
+	msgKeep:    {32, 32, (*service).onKeep},
+	msgLeave:   {8, 8, (*service).onLeave},
+}
+
+func (s *service) handle(data []byte, address *net.UDPAddr) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(data) < 4 {
+		s.junk++
+		return
+	}
+	kind, body, now := data[2], data[4:], time.Now()
+	if kind == msgHello {
+		switch {
+		case len(data) < helloSize:
+			s.junk++
+		case data[1] != version:
+			s.send(address, msgError, []byte{errVersion})
+		default:
+			s.send(address, msgCookie, body[:8], s.cookie(address, now.Unix()/cookieSeconds))
+		}
+		return
+	}
+	h, known := handlers[kind]
+	if data[1] != version || !known || len(body) < h.smallest || len(body) > h.largest {
+		s.junk++
+		return
+	}
+	h.run(s, body, address, now)
+}
+
+func u16(v uint16) []byte { return binary.BigEndian.AppendUint16(nil, v) }
+func u32(v uint32) []byte { return binary.BigEndian.AppendUint32(nil, v) }
+func u64(v uint64) []byte { return binary.BigEndian.AppendUint64(nil, v) }
+
+func (s *service) onHost(body []byte, address *net.UDPAddr, now time.Time) {
+	cookie, number := body[:16], binary.BigEndian.Uint16(body[16:])
+	ident, serverIP, mac := body[18:34], body[34:38], body[38:54]
+	if !s.cookieOK(cookie, address, now) {
+		return
+	}
+	ip := address.IP.String()
+	if wrong := s.tries[tryKey{"password", ip}]; wrong != nil && !wrong.has(1, now) {
+		s.send(address, msgError, []byte{errTooMany})
+		return
+	}
+	if !hmac.Equal(mac, s.mac([]byte{msgHost}, body[:38])) {
+		code := byte(errPassword)
+		if !s.allow("password", ip, 5, 5, now) {
+			code = errTooMany
+		}
+		s.send(address, msgError, []byte{code})
+		return
+	}
+	if s.opts.relayMin != 0 && s.publicIP == nil {
+		s.publicIP = net.IP(append([]byte(nil), serverIP...))
+		log.Printf("relay address taken from the first host: %s", s.publicIP)
+	}
+	var r *room
+	for _, other := range s.rooms {
+		if other.host.ident == [16]byte(ident) {
+			r = other
+		}
+	}
+	if r != nil {
+		s.moveMember(r.host, address, now)
+	} else {
+		if len(s.rooms) >= s.opts.maxRooms {
+			s.send(address, msgError, []byte{errFull})
+			return
+		}
+		for number >= numRooms || s.rooms[number] != nil {
+			var random [2]byte
+			randomBytes(random[:])
+			number = binary.BigEndian.Uint16(random[:]) % numRooms
+		}
+		r = &room{number: number, guests: map[uint32]*member{}, nextMember: 1}
+		if s.opts.rate > 0 {
+			r.bandwidth = newBucket(float64(s.opts.rate), float64(max(s.opts.rate/4, 65536)), now)
+		}
+		r.host = s.newMember(r, 0, ident, address, now)
+		s.rooms[number] = r
+		log.Printf("room %d: opened by %s", number, address)
+	}
+	s.send(address, msgRoom, u16(r.number), r.host.token[:], address.IP.To4(), u16(uint16(address.Port)))
+}
+
+func (s *service) onJoin(body []byte, address *net.UDPAddr, now time.Time) {
+	cookie, number, ident := body[:16], binary.BigEndian.Uint16(body[16:]), body[18:34]
+	if !s.cookieOK(cookie, address, now) {
+		return
+	}
+	r := s.rooms[number]
+	var guest *member
+	if r != nil {
+		for _, other := range r.guests {
+			if other.ident == [16]byte(ident) {
+				guest = other
+			}
+		}
+	}
+	if guest != nil {
+		s.moveMember(guest, address, now)
+	} else {
+		if !s.allow("join", address.IP.String(), float64(s.opts.joinTries), float64(s.opts.joinTries), now) {
+			s.send(address, msgError, []byte{errTooMany})
+			return
+		}
+		if r == nil {
+			s.send(address, msgNoHost, u16(number))
+			return
+		}
+		if len(r.guests) >= s.opts.maxGuests {
+			// the quietest guest that was never let in makes way, so strangers cannot hold the room
+			var quietest *member
+			for _, other := range r.guests {
+				if !other.admitted && now.Sub(other.heard) > 5*time.Second &&
+					(quietest == nil || other.heard.Before(quietest.heard)) {
+					quietest = other
+				}
+			}
+			if quietest == nil {
+				s.send(address, msgError, []byte{errFull})
+				return
+			}
+			s.dropMember(quietest, "replaced")
+		}
+		guest = s.newMember(r, r.nextMember, ident, address, now)
+		r.nextMember++
+		r.guests[guest.number] = guest
+		log.Printf("room %d: guest %d from %s", number, guest.number, address)
+	}
+	s.send(address, msgJoined, u16(number), guest.token[:], u32(guest.number), address.IP.To4(),
+		u16(uint16(address.Port)))
+}
+
+// other is where a message from m goes, and the member number it arrives with.
+func other(m *member, number uint32) (*member, uint32) {
+	if m.number != 0 {
+		return m.room.host, m.number
+	}
+	return m.room.guests[number], 0
+}
+
+func (s *service) onForward(body []byte, address *net.UDPAddr, now time.Time) {
+	m := s.member(body[:8], address)
+	if m == nil || !m.forwards.take(1, now) {
+		return
+	}
+	m.heard = now
+	if target, number := other(m, binary.BigEndian.Uint32(body[8:])); target != nil {
+		s.send(target.address, msgForward, u32(number), body[12:])
+	}
+}
+
+func (s *service) onAdmit(body []byte, address *net.UDPAddr, now time.Time) {
+	host := s.member(body[:8], address)
+	if host == nil || host.number != 0 || !hmac.Equal(body[20:36], s.mac([]byte{msgAdmit}, body[:20])) {
+		return
+	}
+	r := host.room
+	number, count := binary.BigEndian.Uint32(body[8:]), binary.BigEndian.Uint64(body[12:])
+	guest := r.guests[number]
+	if guest == nil || count <= r.admitCount {
+		return
+	}
+	r.admitCount = count
+	host.heard = now
+	host.admitted, guest.admitted = true, true
+	for _, target := range []*member{host, guest} {
+		s.send(target.address, msgAdmitted, u32(number), []byte(target.user), []byte(target.password))
+	}
+}
+
+func (s *service) onKeep(body []byte, address *net.UDPAddr, now time.Time) {
+	m := s.member(body[:8], address)
+	if m == nil {
+		return
+	}
+	m.heard = now
+	s.send(address, msgKept, u32(uint32(now.Sub(s.started).Milliseconds())), u32(cpuMillis()),
+		u64(m.room.relayed), u32(m.room.dropped), u32(uint32(len(m.relays))))
+}
+
+func (s *service) onLeave(body []byte, address *net.UDPAddr, _ time.Time) {
+	if m := s.member(body, address); m != nil {
+		s.dropMember(m, "left")
+	}
+}
+
+// authenticate gives pion/turn the key of a member the host has let in. There are no accounts:
+// the credentials were made when the member joined and die with it.
+func (s *service) authenticate(request *turn.RequestAttributes) (string, []byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.users[request.Username]
+	if m == nil || !m.admitted {
+		return "", nil, false
+	}
+	return m.user, turn.GenerateAuthKey(m.user, realm, m.password), true
+}

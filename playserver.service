@@ -1,0 +1,30 @@
+# systemd unit for the play server.
+#   install -m 755 playserver-linux-amd64 /usr/local/bin/playserver
+#   install -d -m 700 /etc/playserver
+#   head -c 18 /dev/urandom | base64 > /etc/playserver/password; chmod 600 /etc/playserver/password
+#   install -m 644 playserver.service /etc/systemd/system/
+#   systemctl daemon-reload; systemctl enable --now playserver
+[Unit]
+Description=Augustus co-op play server
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/playserver --port 7734
+LoadCredential=password:/etc/playserver/password
+DynamicUser=yes
+Restart=on-failure
+RestartSec=2
+MemoryMax=256M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_NETLINK AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
