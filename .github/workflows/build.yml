@@ -75,6 +75,6 @@ jobs:
           cd out
           gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" \
             --title "duumviri-server ${GITHUB_REF_NAME#v}" \
-            --notes "Prototype play server. The released game does not use it yet."
+            --notes "The play server for Duumviri. Duumviri 0.3.0 and later use it to play over the internet with a code."
     permissions:
       contents: write

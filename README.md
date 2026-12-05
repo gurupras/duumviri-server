@@ -3,9 +3,10 @@
 The play server for [Duumviri](https://github.com/gurupras/duumviri), two-player co-op for
 Caesar III. It is one static program that both players' games connect to.
 
-It is a prototype. The released game does not use it yet, and players connect by address. The
-server has been tried with the test client in `client/`, which does not encrypt anything between
-the two sides.
+Duumviri 0.3.0 and later use it to play over the internet with a short code, and need version 0.1.1
+or later of this server. This is new: it has been tried between Linux and Windows computers on one
+local network. Players can still join by address without a server. The test client in `client/` is
+separate from the game and does not encrypt anything between the two sides.
 
 The server keeps rooms named by the start of a game's code and passes messages between the two
 sides. It is also their STUN and TURN server ([pion/turn](https://github.com/pion/turn), MIT), with
